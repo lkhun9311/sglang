@@ -25,7 +25,7 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
-from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, mamba2_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
@@ -288,6 +288,13 @@ class BaseRunner(ABC):
             )
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
+
+        if mamba2_config(mr.model_config) is not None:
+            from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+                prewarm_mamba2_prefill_kernels,
+            )
+
+            prewarm_mamba2_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
         if should_run_flashinfer_autotune(self.model_runner):
             buffers, batch_size = self._autotune_buffers()

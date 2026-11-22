@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
@@ -1234,6 +1235,34 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             forward_batch,
         )
 
+    def prewarm_prefill_kernels(self, model: torch.nn.Module) -> None:
+        """Autotune the Mamba2 prefill scan for batches with initial states."""
+        mixers = {}
+        for module in model.modules():
+            if isinstance(module, MambaMixer2):
+                geometry = (
+                    module.num_heads // module.tp_size,
+                    module.head_dim,
+                    module.n_groups // module.tp_size,
+                    module.ssm_state_size,
+                )
+                mixers.setdefault(geometry, module)
+        if not mixers:
+            return
+        state_dtype = self.state_pool.mamba_cache.temporal.dtype
+        tic = time.perf_counter()
+        for mixer in mixers.values():
+            mixer.prewarm_prefill_kernels(
+                chunk_size=self.mamba_chunk_size,
+                dtype=self._model_runner.dtype,
+                state_dtype=state_dtype,
+            )
+        logger.info(
+            "Prewarmed the Mamba2 prefill scan for %d layer geometries in %.1f s.",
+            len(mixers),
+            time.perf_counter() - tic,
+        )
+
     def forward(
         self,
         mixer: MambaMixer2,
@@ -1929,3 +1958,17 @@ class ShortConvHybridAttnBackend(HybridLinearAttnBackend):
 
     def conv_state_metadata(self, layer_id: int, forward_batch: ForwardBatch):
         return self.short_conv_backend.conv_state_metadata(layer_id, forward_batch)
+
+
+def prewarm_mamba2_prefill_kernels(
+    *, attn_backend: AttentionBackend, model: torch.nn.Module
+) -> None:
+    """Prewarm the Mamba2 prefill scan behind a runner's attention backend."""
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    if isinstance(attn_backend, HybridLinearAttnBackend) and isinstance(
+        attn_backend.linear_attn_backend, Mamba2AttnBackend
+    ):
+        attn_backend.linear_attn_backend.prewarm_prefill_kernels(model)

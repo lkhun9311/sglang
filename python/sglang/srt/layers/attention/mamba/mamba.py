@@ -439,6 +439,85 @@ class MambaMixer2(torch.nn.Module):
 
         self.prefix = prefix
 
+    def prewarm_prefill_kernels(
+        self, *, chunk_size: int, dtype: torch.dtype, state_dtype: torch.dtype
+    ) -> None:
+        """Run the prefill scan once without and once with initial states.
+
+        Startup batches have no cached prefix, so the scan kernels autotune with
+        the initial-state pointers set to None.
+        Serving passes them once a batch holds a chunked or prefix-cached request.
+        The Triton autotune key changes with that, so the first such batch would
+        autotune again after the server is ready.
+        """
+        local_num_heads = self.num_heads // self.tp_size
+        local_num_groups = self.n_groups // self.tp_size
+        device = self.A.device
+        # Two sequences, the second starting inside a chunk, as in a mixed batch.
+        seq_lens = [2 * chunk_size + chunk_size // 2, chunk_size + 3]
+        num_tokens = sum(seq_lens)
+        query_start_loc = torch.tensor(
+            [0, seq_lens[0], num_tokens], dtype=torch.int32, device=device
+        )
+        seq_idx = torch.repeat_interleave(
+            torch.arange(len(seq_lens), dtype=torch.int32, device=device),
+            query_start_loc.diff(),
+        ).unsqueeze(0)
+        x = torch.randn(
+            1, num_tokens, local_num_heads, self.head_dim, dtype=dtype, device=device
+        )
+        dt = torch.randn(1, num_tokens, local_num_heads, dtype=dtype, device=device)
+        B = torch.randn(
+            1,
+            num_tokens,
+            local_num_groups,
+            self.ssm_state_size,
+            dtype=dtype,
+            device=device,
+        )
+        C = torch.randn_like(B)
+        out = torch.empty_like(x)
+        chunk_indices, chunk_offsets = (
+            Mamba2Metadata._query_start_loc_to_chunk_indices_offsets(
+                query_start_loc, chunk_size, num_tokens
+            )
+        )
+        initial_states = torch.zeros(
+            len(seq_lens),
+            local_num_heads,
+            self.head_dim,
+            self.ssm_state_size,
+            dtype=state_dtype,
+            device=device,
+        )
+        for with_initial_states in (False, True):
+            # Same arguments as the prefill call in `forward`.
+            mamba_chunk_scan_combined(
+                x,
+                dt,
+                self.A,
+                B,
+                C,
+                chunk_size=chunk_size,
+                D=self.D,
+                z=None,
+                dt_bias=self.dt_bias,
+                seq_idx=seq_idx,
+                chunk_indices=chunk_indices if with_initial_states else None,
+                chunk_offsets=chunk_offsets if with_initial_states else None,
+                cu_seqlens=query_start_loc,
+                initial_states=initial_states if with_initial_states else None,
+                return_varlen_states=True,
+                return_final_states=False,
+                return_track_states=True,
+                track_seq_idx=None,
+                track_end_locs=None,
+                dt_softplus=True,
+                dt_limit=(0.0, float("inf")),
+                out=out,
+                state_dtype=state_dtype,
+            )
+
     def forward(
         self,
         *,
